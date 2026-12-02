@@ -6,6 +6,7 @@ namespace Onelo\Tests\Features;
 
 use Onelo\Features\ArrayStore;
 use Onelo\Features\FeaturesClient;
+use Onelo\Features\UserFeatures;
 use Onelo\Tests\Support\FakeTransport;
 use Onelo\Tests\Support\Fixtures;
 use PHPUnit\Framework\TestCase;
@@ -122,6 +123,93 @@ final class FeaturesClientTest extends TestCase
         $f->invalidateUser('u1');
         $f->forUser('u1');
         self::assertSame(2, $fake->calls); // cache dropped → second resolve hit the network
+    }
+
+    // ── plan limits on forUser (#1388) ────────────────────────────────────────
+
+    public function testForUserExposesLimits(): void
+    {
+        $fake = FakeTransport::json(200, ['features' => ['x' => ['status' => 'enabled']], 'limits' => ['projects' => 50]]);
+        $uf = $this->userClient($fake)->forUser('u1');
+        self::assertSame(50, $uf->getLimit('projects'));
+        self::assertSame(['projects' => 50], $uf->limits());
+        self::assertTrue($uf->isEnabled('x'));
+    }
+
+    /** @return array<string, array{0: FakeTransport}> */
+    public static function emptyLimitsResponses(): array
+    {
+        return [
+            'missing key' => [FakeTransport::json(200, ['features' => ['x' => ['status' => 'enabled']]])],
+            'empty object' => [FakeTransport::raw(200, '{"features":{"x":{"status":"enabled"}},"limits":{}}')],
+            'list' => [FakeTransport::json(200, ['features' => ['x' => ['status' => 'enabled']], 'limits' => [1, 2]])],
+            'string' => [FakeTransport::json(200, ['features' => ['x' => ['status' => 'enabled']], 'limits' => 'projects'])],
+            'null' => [FakeTransport::json(200, ['features' => ['x' => ['status' => 'enabled']], 'limits' => null])],
+        ];
+    }
+
+    /** @dataProvider emptyLimitsResponses */
+    public function testForUserMissingOrMalformedLimitsIsEmpty(FakeTransport $fake): void
+    {
+        $uf = $this->userClient($fake)->forUser('u1');
+        self::assertSame([], $uf->limits());
+        self::assertNull($uf->getLimit('x'));
+        self::assertTrue($uf->isEnabled('x')); // a bad `limits` must not wipe valid features
+    }
+
+    public function testForUserKeepsOnlyIntegerLimits(): void
+    {
+        $fake = FakeTransport::json(200, ['features' => [], 'limits' => ['a' => 1, 'b' => true, 'c' => 1.5, 'd' => '5', 'e' => null]]);
+        $uf = $this->userClient($fake)->forUser('u1');
+        self::assertSame(['a' => 1], $uf->limits());
+        self::assertNull($uf->getLimit('b'));
+    }
+
+    public function testForUserFailureGivesEmptyLimits(): void
+    {
+        foreach ([FakeTransport::throwing(), FakeTransport::json(500, ['limits' => ['x' => 1]]), FakeTransport::raw(200, 'not json')] as $fake) {
+            $uf = $this->userClient($fake)->forUser('u1');
+            self::assertSame([], $uf->limits());
+            self::assertNull($uf->getLimit('x'));
+        }
+    }
+
+    public function testForUserLimitsArePerUserAndCached(): void
+    {
+        $fake = FakeTransport::sequence([
+            [200, ['features' => [], 'limits' => ['projects' => 50]]],
+            [200, ['features' => [], 'limits' => ['projects' => 5]]],
+        ]);
+        $f = $this->userClient($fake);
+        self::assertSame(50, $f->forUser('u1')->getLimit('projects'));
+        self::assertSame(5, $f->forUser('u2')->getLimit('projects'));
+        self::assertSame(50, $f->forUser('u1')->getLimit('projects')); // from cache
+        self::assertSame(2, $fake->calls);
+    }
+
+    public function testInvalidateUserDropsCachedLimits(): void
+    {
+        foreach (['u1', null] as $target) {
+            $fake = FakeTransport::sequence([
+                [200, ['features' => [], 'limits' => ['projects' => 50]]],
+                [200, ['features' => [], 'limits' => ['projects' => 7]]],
+            ]);
+            $f = $this->userClient($fake);
+            self::assertSame(50, $f->forUser('u1')->getLimit('projects'));
+            $f->invalidateUser($target);
+            $uf = $f->forUser('u1');
+            self::assertSame(2, $fake->calls);
+            self::assertSame(7, $uf->getLimit('projects'));
+            self::assertSame(['projects' => 7], $uf->limits());
+        }
+    }
+
+    public function testUserFeaturesWithoutLimitsArgument(): void
+    {
+        $uf = new UserFeatures('u1', ['f' => ['status' => 'enabled']]);
+        self::assertTrue($uf->isEnabled('f'));
+        self::assertSame([], $uf->limits());
+        self::assertNull($uf->getLimit('f'));
     }
 
     // ── discovery batch-ping ──────────────────────────────────────────────────

@@ -206,6 +206,8 @@ final class FeaturesClient
      * Resolve features for a SPECIFIC user_id — the multi-user-safe path (no
      * global identity mutation, no cross-user race). Cached per-user for `ttl`
      * seconds. Fail-closed: a network/HTTP error resolves every feature to hidden.
+     * Plan limits (getLimit('projects')) come from the same response and share
+     * the per-user cache entry; a failure leaves them empty.
      *
      * @throws SecretKeyRequired when the client holds a publishable key — a
      *                           per-user call must be signed with the secret key (#520).
@@ -222,7 +224,77 @@ final class FeaturesClient
             $this->userCache->put($userId, $snapshot, $ttl);
         }
 
-        return new UserFeatures($userId, $snapshot);
+        return new UserFeatures($userId, $snapshot['features'], $snapshot['limits']);
+    }
+
+    /**
+     * Every plan's flag states — for an admin panel showing which features each
+     * plan has (#1174). Reads GET /api/sdk/features/rules-by-plan on every call
+     * (no cache), so a Deploy or a new plan shows at once.
+     *
+     * A plan's state is what an anonymous user of that plan sees: kill switches,
+     * static modes and the "users on other plans see" fallback apply; user
+     * overrides, groups and percentage rollouts do not. `enabled` is the
+     * Feature::isEnabled() rule (status enabled, new or beta).
+     *
+     * @return list<array{plan: string, label: string, sortOrder: ?int,
+     *                    flags: list<array{name: string, enabled: bool, status: string}>}>
+     *                    active plans by sort order, flags by name
+     *
+     * @throws \LogicException     when the client holds a publishable key (nothing is sent)
+     * @throws FeaturesException   on an HTTP failure (getCode() is the status) or a
+     *                             network failure (getCode() is 0) — never an empty list
+     */
+    public function rulesByPlan(): array
+    {
+        if (!$this->client->isSecretKey) {
+            throw new \LogicException('$onelo->features->rulesByPlan() requires the Secret Key (onelo_sk_…) — call it from your server.');
+        }
+        $query = $this->client->featureEnvironment !== null
+            ? '?environment=' . rawurlencode($this->client->featureEnvironment)
+            : '';
+        try {
+            $resp = $this->client->transport->send(
+                'GET',
+                $this->client->apiUrl . '/api/sdk/features/rules-by-plan' . $query,
+                ['X-Onelo-Secret-Key' => $this->client->key] + self::headers(),
+                null,
+                $this->client->requestTimeoutMs,
+            );
+        } catch (TransportException $e) {
+            throw new FeaturesException('network error: ' . $e->getMessage(), 0, $e);
+        }
+        if ($resp->status < 200 || $resp->status >= 300) {
+            $detail = '';
+            try {
+                $body = $resp->json();
+                $detail = is_array($body) && isset($body['detail']) && is_string($body['detail']) ? ' — ' . $body['detail'] : '';
+            } catch (\JsonException) {
+                // Not JSON; the status alone names the failure.
+            }
+            throw new FeaturesException('features/rules-by-plan failed: HTTP ' . $resp->status . $detail, $resp->status);
+        }
+        $body = $resp->json();
+        $plans = is_array($body) && is_array($body['plans'] ?? null) ? $body['plans'] : [];
+        $out = [];
+        foreach ($plans as $p) {
+            $flags = [];
+            foreach ((is_array($p['flags'] ?? null) ? $p['flags'] : []) as $f) {
+                $flags[] = [
+                    'name' => (string) $f['name'],
+                    'enabled' => (bool) ($f['enabled'] ?? false),
+                    'status' => (string) ($f['status'] ?? 'hidden'),
+                ];
+            }
+            $out[] = [
+                'plan' => (string) $p['plan'],
+                'label' => (string) ($p['label'] ?? $p['plan']),
+                'sortOrder' => isset($p['sort_order']) ? (int) $p['sort_order'] : null,
+                'flags' => $flags,
+            ];
+        }
+
+        return $out;
     }
 
     /**
@@ -360,17 +432,18 @@ final class FeaturesClient
     }
 
     /**
-     * One stateless POST /api/sdk/features/resolve for `userId` → {name: state}.
-     * Fail-closed: returns [] (→ every feature hidden) on any failure.
+     * One stateless POST /api/sdk/features/resolve for `userId` →
+     * {features: {name: state}, limits: {name: int}}. Fail-closed: both maps are
+     * empty (→ every feature hidden, no limits) on any failure.
      *
-     * @return array<string, mixed>
+     * @return array{features: array<string, mixed>, limits: array<string, int>}
      */
     private function resolveUser(string $userId): array
     {
         if ($this->client->apiUrl === '' || $this->client->key === '') {
             error_log('[onelo.features] forUser: missing apiUrl/key — resolving empty');
 
-            return [];
+            return ['features' => [], 'limits' => []];
         }
         $body = [
             'publishableKey' => $this->client->key,
@@ -392,12 +465,12 @@ final class FeaturesClient
         } catch (TransportException $e) {
             error_log('[onelo.features] forUser resolve failed (fail-closed → hidden): ' . $e->getMessage());
 
-            return [];
+            return ['features' => [], 'limits' => []];
         }
         if ($resp->status < 200 || $resp->status >= 300) {
             error_log('[onelo.features] forUser resolve HTTP ' . $resp->status . ' (fail-closed → hidden)');
 
-            return [];
+            return ['features' => [], 'limits' => []];
         }
         $data = json_decode($resp->body, true);
         $feats = (is_array($data) && isset($data['features']) && is_array($data['features'])) ? $data['features'] : [];
@@ -405,8 +478,18 @@ final class FeaturesClient
         foreach ($feats as $name => $state) {
             $out[(string) $name] = is_array($state) ? $state : ['status' => is_string($state) ? $state : (string) $state];
         }
+        // #1388: plan limits — a JSON object only (a JSON list is not a map),
+        // whole numbers only (is_int drops bool, float, string, null).
+        $rawLimits = (is_array($data) && isset($data['limits']) && is_array($data['limits']) && !array_is_list($data['limits']))
+            ? $data['limits'] : [];
+        $limits = [];
+        foreach ($rawLimits as $name => $value) {
+            if (is_int($value)) {
+                $limits[(string) $name] = $value;
+            }
+        }
 
-        return $out;
+        return ['features' => $out, 'limits' => $limits];
     }
 
     /**

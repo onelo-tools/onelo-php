@@ -81,7 +81,7 @@ Failures map to the status you'd expect: invalid or missing token → **401**, f
 | Module | What it does | Key API |
 |---|---|---|
 | **Auth** | Verify tokens issued to your users by Onelo | `Verify::verifyToken()`, `Verify::verifyWithRetry()`, `Verify::extractBearerToken()` |
-| `$onelo->features` | Plan-gated feature flags | `isEnabled()`, `feature()`, `declare()`, `forUser()`, `ready()` |
+| `$onelo->features` | Plan-gated feature flags | `isEnabled()`, `feature()`, `declare()`, `forUser()`, `rulesByPlan()`, `ready()` |
 | `$onelo->monitor` | Error and event reporting, breadcrumbs | `init()`, `captureException()`, `track()`, `setUser()`, `flush()` |
 | `$onelo->store` | Your app's plans with prices (secret key) | `listPlans()` |
 
@@ -97,6 +97,17 @@ $flags = $onelo->features->forUser($userId);
 ```
 
 **Per-user calls require the secret key.** `forUser($userId)`, `identify($userId)` and a listener or consumer with a fixed `userId` send a user id that the Onelo backend trusts only from a secret-key caller. A publishable key is public, so a client built with one throws `Onelo\Features\SecretKeyRequired` on these calls ("use your secret key (onelo_sk_…) on the server") instead of sending a request anyone could forge. Anonymous calls (`isEnabled()`, `feature()`, `declare()`, `identify(null)`) work with either key. The `publishableKey` argument is deprecated for servers; pass `secretKey` (or `key`).
+
+Every plan's flag states, for an admin panel that shows which features each plan has (secret key only):
+
+```php
+foreach ($onelo->features->rulesByPlan() as $plan) {
+    // ['plan' => 'pro', 'label' => 'Pro', 'sortOrder' => 2,
+    //  'flags' => [['name' => 'export', 'enabled' => true, 'status' => 'enabled'], ...]]
+}
+```
+
+Plans are your app's active plans by sort order; `flags` are all flags by name. A plan's state is what an anonymous user of that plan sees after your last Deploy: kill switches, static modes and the "users on other plans see" fallback apply, but user overrides, groups and percentage rollouts do not, so a plan served only by a rollout shows its fallback. `enabled` follows `Feature::isEnabled()` (status `enabled`, `new` or `beta`). The configured `featureEnvironment` is forwarded. Every call reads Onelo afresh, so a Deploy or a new plan shows at once. A publishable-key client throws `LogicException` before sending; a refused or failed request throws `Onelo\Features\FeaturesException` (`getCode()` is the HTTP status, 0 for a network error).
 
 Plans with prices, so an admin panel never copies them from the dashboard. `plan` is the same key as `OneloUser::$plan`; amounts are in minor units. A refused or failed request throws `Onelo\Store\StoreException` (with `status`); a publishable-key client throws `LogicException` before sending.
 
